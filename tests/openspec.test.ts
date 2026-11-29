@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 
-import { loadChanges, parseTasks } from '../src/openspec.ts'
+import { loadArchived, loadChanges, parseTasks, computeStage } from '../src/openspec.ts'
+
+const ARTIFACTS = { proposal: 'done', specs: 'done', design: 'done', tasks: 'done' } as const
 
 const TASKS = `# Tasks
 
@@ -31,6 +33,20 @@ describe('parseTasks', () => {
   })
 })
 
+describe('computeStage', () => {
+  test('all tasks done means ready to archive', () => {
+    assert.equal(computeStage(3, 3, ARTIFACTS), 'ready')
+  })
+
+  test('every artifact present but open tasks means apply', () => {
+    assert.equal(computeStage(1, 3, ARTIFACTS), 'apply')
+  })
+
+  test('a missing artifact means still planning', () => {
+    assert.equal(computeStage(1, 3, { ...ARTIFACTS, design: 'pending' }), 'planning')
+  })
+})
+
 describe('loadChanges', () => {
   let root: string
 
@@ -40,6 +56,8 @@ describe('loadChanges', () => {
     await mkdir(join(root, 'openspec', 'changes', 'user-library'), { recursive: true })
     await mkdir(join(root, 'openspec', 'changes', 'empty'), { recursive: true })
     await writeFile(join(root, 'openspec', 'changes', 'user-library', 'tasks.md'), TASKS)
+    await mkdir(join(root, 'openspec', 'changes', 'archive', 'old-change'), { recursive: true })
+    await writeFile(join(root, 'openspec', 'changes', 'archive', 'old-change', 'tasks.md'), TASKS)
   })
 
   after(async () => {
@@ -62,5 +80,12 @@ describe('loadChanges', () => {
     finally {
       await rm(missing, { recursive: true, force: true })
     }
+  })
+
+  test('reads the archive separately and marks it complete', async () => {
+    const archived = await loadArchived(root)
+    assert.deepEqual(archived.map(change => [change.name, change.stage, change.artifacts.tasks]), [
+      ['old-change', 'ready', 'done'],
+    ])
   })
 })
