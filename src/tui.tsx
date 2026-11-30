@@ -1,6 +1,6 @@
 import { Plugin, usePlugin } from '@opencode/plugin/tui'
 import { createTextAttributes, type RGBA } from '@opentui/core'
-import { For, Show } from 'solid-js'
+import { createSignal, For, Show } from 'solid-js'
 
 import { loadArchived, loadChanges } from './openspec'
 import type { Change, Stage } from './types'
@@ -114,6 +114,7 @@ function artifactMarks(change: Change): string {
 export default Plugin.define({
   id: 'openspec-pane',
   async setup(context) {
+    const [tick, setTick] = createSignal(0)
     const [state, setState] = context.storage.memory('state', {
       initial: {
         changes: [] as Change[],
@@ -122,7 +123,8 @@ export default Plugin.define({
         collapsed: {} as Record<string, boolean>,
         /** Session id → a turn is running in it. */
         busy: {} as Record<string, boolean>,
-        spinnerTick: 0,
+        /** Session id → what the last apply click asked for (group and/or task label). */
+        target: {} as Record<string, { change: string; group?: string; task?: string }>,
       },
     })
 
@@ -195,6 +197,21 @@ export default Plugin.define({
     /** Sessions of the open panel, so the spinner can ask the host directly. */
     let panelSession: string | undefined
 
+    /** When each session was last sent a task: the spinner starts at once, before the host reports the turn. */
+    const sentAt: Record<string, number> = {}
+    function recentlySent(sessionID: string): boolean {
+      return Date.now() - (sentAt[sessionID] ?? 0) < 600000
+    }
+
+    /** Forgets the click, unless it is so fresh that an idle event can only belong to an earlier turn. */
+    function clearSent(sessionID: string): boolean {
+      if (Date.now() - (sentAt[sessionID] ?? 0) < 1500) {
+        return false
+      }
+      delete sentAt[sessionID]
+      return true
+    }
+
     /**
      * A turn is running in the session or in any of its family (subagents):
      * the events we tracked, or else what the host reports.
@@ -203,10 +220,10 @@ export default Plugin.define({
       try {
         const family = context.data.session.family(sessionID)
         const ids = family.length > 0 ? family : [sessionID]
-        return ids.some(id => state.busy[id] === true || context.data.session.status(id) === 'running')
+        return ids.some(id => state.busy[id] === true || context.data.session.status(id) === 'running') || recentlySent(sessionID)
       }
       catch {
-        return state.busy[sessionID] === true
+        return state.busy[sessionID] === true || recentlySent(sessionID)
       }
     }
 
@@ -258,11 +275,21 @@ export default Plugin.define({
     }
 
     /** Sends a prompt to the session so the model applies part of a change. */
-    function applyPrompt(sessionID: string, text: string): void {
+    function applyPrompt(sessionID: string, text: string, target: { change: string; group?: string; task?: string }): void {
       if (!sessionID) {
         return
       }
-      context.client.session.prompt({ sessionID, text, delivery: 'queue' }).catch((error: unknown) => {
+      sentAt[sessionID] = Date.now()
+      setState(draft => {
+        draft.target[sessionID] = target
+      })
+      // `resume` makes the host start a turn when the session is idle; a plain
+      // queued prompt would just wait for the next one.
+      context.client.session.prompt({ sessionID, text, delivery: 'queue', resume: true }).catch((error: unknown) => {
+        delete sentAt[sessionID]
+        setState(draft => {
+          delete draft.target[sessionID]
+        })
         context.ui.toast.show({
           title: 'OpenSpec',
           message: `Could not send the task: ${error instanceof Error ? error.message : String(error)}`,
@@ -313,14 +340,15 @@ export default Plugin.define({
 
     /** One active change: header, artifact marks, and collapsible groups. */
     const ChangeView = (props: { change: Change; width: number; sessionID: string }) => {
+      const target = () => state.target[props.sessionID]
       const running = () => isBusy(props.sessionID)
-        && activeName() === props.change.name
+        && (target() ? target()?.change === props.change.name : activeName() === props.change.name)
       const firstPending = () => props.change.groups.flatMap(group => group.tasks).find(task => !task.isDone)
       const headerColor = () => (running() ? context.theme.text.feedback.success.base : stageColor(props.change.stage))
       const changeKey = `change:${props.change.name}`
       const changeCollapsed = () => state.collapsed[changeKey] === true
       const header = () => {
-        const spin = running() ? `${spinnerFrame(state.spinnerTick)} ` : ''
+        const spin = running() ? `${spinnerFrame(tick())} ` : ''
         return `${changeCollapsed() ? '▸' : '▾'} ${spin}${props.change.name} ${bar(props.change.done, props.change.total)} ${props.change.done}/${props.change.total}`
       }
 
@@ -347,6 +375,7 @@ export default Plugin.define({
                           run: () => applyPrompt(
                             props.sessionID,
                             `Apply the OpenSpec change "${props.change.name}": implement the pending tasks of the group "${group.title}" in openspec/changes/${props.change.name}/tasks.md, and mark each one as done (- [x]) when finished. Do not touch other groups.`,
+                            { change: props.change.name, group: group.title },
                           ),
                         }
                       : undefined}
@@ -356,14 +385,18 @@ export default Plugin.define({
                   <Show when={!collapsed()}>
                   <For each={group.tasks}>
                       {(task) => {
-                        const isRunning = () => running() && firstPending() === task
+                        const isRunning = () => running() && (target()?.task
+                          ? target()?.task === task.label
+                          : target()?.group
+                            ? target()?.group === group.title && !task.isDone && group.tasks.find(t => !t.isDone) === task
+                            : firstPending() === task)
                         const fg = () => isRunning()
                           ? context.theme.text.feedback.success.base
                           : task.isDone
                             ? context.theme.text.faint
                             : context.theme.text.base
                         const marker = () => isRunning()
-                          ? `${spinnerFrame(state.spinnerTick)} `
+                          ? `${spinnerFrame(tick())} `
                           : task.isDone
                             ? '☑ '
                             : '☐ '
@@ -379,6 +412,7 @@ export default Plugin.define({
                                   run: () => applyPrompt(
                                     props.sessionID,
                                     `Apply the OpenSpec change "${props.change.name}": implement only this task from openspec/changes/${props.change.name}/tasks.md, and mark it as done (- [x]) when finished: "${task.label}". Do not touch other tasks.`,
+                                    { change: props.change.name, task: task.label },
                                   ),
                                 }}
                           >
@@ -519,23 +553,55 @@ export default Plugin.define({
     }))
 
     const stopIdle = context.data.on('session.idle', (event) => {
+      if (!clearSent(event.data.sessionID)) {
+        return
+      }
       setState(draft => {
         delete draft.busy[event.data.sessionID]
+        delete draft.target[event.data.sessionID]
       })
       void refresh()
     })
     const stopStep = context.data.on('session.step.ended', () => void refresh())
+    const markBusy = (event: { data: { sessionID: string } }) => {
+      setState(draft => {
+        draft.busy[event.data.sessionID] = true
+      })
+    }
+    const markIdle = (event: { data: { sessionID: string } }) => {
+      if (!clearSent(event.data.sessionID)) {
+        return
+      }
+      setState(draft => {
+        delete draft.busy[event.data.sessionID]
+        delete draft.target[event.data.sessionID]
+      })
+      void refresh()
+    }
+    const stopStarted = [
+      context.data.on('session.execution.started', markBusy),
+      context.data.on('session.step.started', markBusy),
+    ]
+    const stopEnded = [
+      context.data.on('session.execution.succeeded', markIdle),
+      context.data.on('session.execution.failed', markIdle),
+      context.data.on('session.execution.interrupted', markIdle),
+    ]
     // The spinner follows the real turn state: busy/retry means a turn is
     // running, idle means it finished. `session.execution.*` is about durable
     // background executions, not the turn the user is watching.
     const stopStatus = context.data.on('session.status', (event) => {
       const busy = event.data.status.type !== 'idle'
+      if (!busy && !clearSent(event.data.sessionID)) {
+        return
+      }
       setState(draft => {
         if (busy) {
           draft.busy[event.data.sessionID] = true
         }
         else {
           delete draft.busy[event.data.sessionID]
+          delete draft.target[event.data.sessionID]
         }
       })
       if (!busy) {
@@ -550,9 +616,7 @@ export default Plugin.define({
       if (!Object.values(state.busy).some(Boolean) && !(panelSession && isBusy(panelSession))) {
         return
       }
-      setState(draft => {
-        draft.spinnerTick = (draft.spinnerTick + 1) % 100000
-      })
+      setTick(value => (value + 1) % 100000)
     }, 100)
 
     // Open on its own at startup when the project has active changes, in
@@ -565,6 +629,8 @@ export default Plugin.define({
     return () => {
       stopIdle()
       stopStep()
+      stopStarted.forEach(stop => stop())
+      stopEnded.forEach(stop => stop())
       stopStatus()
       stopSelect()
       clearInterval(timer)
